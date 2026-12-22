@@ -1,6 +1,5 @@
-// Encoding: utf-8
-// Cloud Foundry Java Buildpack
 // Copyright (c) 2015-2018 the original author or authors.
+// Copyright (c) 2026 contributors.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -13,160 +12,226 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+
 package memory
 
 import (
-	"bytes"
 	"strings"
 )
 
-//go:generate counterfeiter -o vmoptionsfakes/fake_vmoptions.go . VmOptions
-type VmOptions interface {
-	DeltaString() string
-	Copy() VmOptions
-	String() string
-	MemOpt(memoryType MemoryType) MemSize
-	SetMemOpt(memoryType MemoryType, size MemSize)
-	ClearMemOpt(memoryType MemoryType) // forgets a memory type, raw or not
-}
-
-type vmOptions struct {
-	memOpts      map[MemoryType]MemSize
-	memOptWasRaw map[MemoryType]bool
-}
-
+// MemoryType identifies a JVM memory flag managed by the calculator.
 type MemoryType int
 
 const (
-	MaxHeapSize MemoryType = iota
+	InitialHeapSize MemoryType = iota
+	MaxHeapSize
 	StackSize
 	ReservedCodeCacheSize
 	MaxDirectMemorySize
 	MaxMetaspaceSize
-	MaxPermSize
-	MemoryTypeLimit // not an actual memory type, used for enumerating the valid memory types
+	MemoryTypeLimit // sentinel for iteration
 )
 
 var switches = map[MemoryType]string{
-	MaxHeapSize:              "-Xmx",
-	MaxMetaspaceSize:         "-XX:MaxMetaspaceSize=",
-	StackSize:                "-Xss",
-	MaxDirectMemorySize:      "-XX:MaxDirectMemorySize=",
-	ReservedCodeCacheSize:    "-XX:ReservedCodeCacheSize=",
-	MaxPermSize:              "-XX:MaxPermSize=",
+	InitialHeapSize:       "-Xms",
+	MaxHeapSize:           "-Xmx",
+	StackSize:             "-Xss",
+	ReservedCodeCacheSize: "-XX:ReservedCodeCacheSize=",
+	MaxDirectMemorySize:   "-XX:MaxDirectMemorySize=",
+	MaxMetaspaceSize:      "-XX:MaxMetaspaceSize=",
 }
 
-func NewVmOptions(rawOpts string) (*vmOptions, error) {
-	var mo map[MemoryType]MemSize = map[MemoryType]MemSize{}
-	var mowr map[MemoryType]bool = map[MemoryType]bool{}
+// SwitchName returns the JVM switch prefix for a MemoryType.
+func SwitchName(mt MemoryType) string {
+	return switches[mt]
+}
 
-	for optMemoryType, sw := range switches {
-		opt, raw, err := parseOpt(rawOpts, sw)
-		if err != nil {
-			return nil, err
-		}
-		if raw {
-			mo[optMemoryType] = opt
-			mowr[optMemoryType] = true
-		} else {
-			mowr[optMemoryType] = false
-		}
+// VmOptions tracks user-supplied and calculator-derived JVM options.
+type VmOptions struct {
+	memOpts        map[MemoryType]MemSize
+	memOptPresent  map[MemoryType]bool
+	memOptWasRaw   map[MemoryType]bool
+	rawExtraFlags  map[string]bool
+	calcExtraFlags []string
+	detectedGC     GCStrategy
+	hasRAMPercent  bool
+	hasAOTOrCDS    bool
+	hasCompactHdrs bool
+}
+
+// NewVmOptions parses a whitespace-separated JVM options string (e.g. JAVA_OPTS / JAVA_TOOL_OPTIONS).
+func NewVmOptions(rawOpts string) (*VmOptions, error) {
+	vm := &VmOptions{
+		memOpts:       make(map[MemoryType]MemSize),
+		memOptPresent: make(map[MemoryType]bool),
+		memOptWasRaw:  make(map[MemoryType]bool),
+		rawExtraFlags: make(map[string]bool),
 	}
 
-	return &vmOptions{
-		memOptWasRaw: mowr,
-		memOpts:      mo,
-	}, nil
-}
+	tokens := strings.Fields(rawOpts)
+	for _, token := range tokens {
+		vm.rawExtraFlags[token] = true
 
-func (vm *vmOptions) Copy() VmOptions {
-	copy := &vmOptions{}
-
-	copy.memOpts = map[MemoryType]MemSize{}
-	for k, v := range vm.memOpts {
-		copy.memOpts[k] = v
-	}
-
-	copy.memOptWasRaw = map[MemoryType]bool{}
-	for k, v := range vm.memOptWasRaw {
-		copy.memOptWasRaw[k] = v
-	}
-
-	return copy
-}
-
-func (vm *vmOptions) DeltaString() string {
-	var bb bytes.Buffer
-
-	first := true
-	for k := MemoryType(0); k < MemoryTypeLimit; k++ {
-		v, ok := vm.memOpts[k]
-		if !ok {
-			continue
+		// Detect GC flags
+		switch token {
+		case "-XX:+UseG1GC":
+			vm.detectedGC = GCG1
+		case "-XX:+UseZGC":
+			vm.detectedGC = GCZGC
+		case "-XX:+UseSerialGC":
+			vm.detectedGC = GCSerial
+		case "-XX:+UseParallelGC":
+			vm.detectedGC = GCParallel
+		case "-XX:+UseShenandoahGC":
+			vm.detectedGC = GCShenandoah
+		case "-XX:+UseCompactObjectHeaders":
+			vm.hasCompactHdrs = true
 		}
-		if vm.memOptWasRaw[k] {
-			continue
+
+		// Detect RAM percentage flags that control heap sizing
+		if strings.HasPrefix(token, "-XX:MaxRAMPercentage=") ||
+			strings.HasPrefix(token, "-XX:InitialRAMPercentage=") ||
+			strings.HasPrefix(token, "-XX:MinRAMPercentage=") {
+			vm.hasRAMPercent = true
 		}
-		if !first {
-			bb.WriteString(" ")
+
+		// Detect AOT Cache (JDK 24/25) or AppCDS flags
+		if strings.HasPrefix(token, "-XX:AOTCache=") ||
+			strings.HasPrefix(token, "-XX:SharedArchiveFile=") {
+			vm.hasAOTOrCDS = true
 		}
-		bb.WriteString(switches[k] + v.String())
-		first = false
-	}
 
-	return bb.String()
-}
-
-// Human readable form of the VM options with a fixed order.
-func (vm *vmOptions) String() string {
-	var bb bytes.Buffer
-
-	first := true
-	for k := MemoryType(0); k < MemoryTypeLimit; k++ {
-		v, ok := vm.memOpts[k]
-		if !ok {
-			continue
-		}
-		if !first {
-			bb.WriteString(", ")
-		}
-		bb.WriteString(switches[k] + v.String())
-		first = false
-	}
-
-	return bb.String()
-}
-
-func (vm *vmOptions) MemOpt(memoryType MemoryType) MemSize {
-	return vm.memOpts[memoryType]
-}
-
-func (vm *vmOptions) SetMemOpt(memoryType MemoryType, size MemSize) {
-	vm.memOpts[memoryType] = size
-}
-
-func (vm *vmOptions) ClearMemOpt(memoryType MemoryType) {
-	delete(vm.memOpts, memoryType)
-	delete(vm.memOptWasRaw, memoryType)
-}
-
-func parseOpt(rawOpts string, sw string) (MemSize, bool, error) {
-	optValue := MEMSIZE_ZERO
-	raw := false
-	opts := strings.Split(rawOpts, " ")
-	for _, opt := range opts {
-		if opt == "" {
-			continue
-		}
-		if strings.Index(opt, sw) == 0 {
-			raw = true
-			value := opt[len(sw):]
-			var err error
-			optValue, err = NewMemSizeFromString(value)
-			if err != nil {
-				return optValue, raw, err
+		// Parse memory switches (last occurrence wins, matching HotSpot behavior)
+		for mt, sw := range switches {
+			if strings.HasPrefix(token, sw) {
+				valStr := token[len(sw):]
+				size, err := NewMemSizeFromString(valStr)
+				if err != nil {
+					return nil, err
+				}
+				vm.memOpts[mt] = size
+				vm.memOptPresent[mt] = true
+				vm.memOptWasRaw[mt] = true
 			}
 		}
 	}
-	return optValue, raw, nil
+
+	return vm, nil
+}
+
+// Copy returns a deep copy of VmOptions.
+func (vm *VmOptions) Copy() *VmOptions {
+	cp := &VmOptions{
+		memOpts:        make(map[MemoryType]MemSize, len(vm.memOpts)),
+		memOptPresent:  make(map[MemoryType]bool, len(vm.memOptPresent)),
+		memOptWasRaw:   make(map[MemoryType]bool, len(vm.memOptWasRaw)),
+		rawExtraFlags:  make(map[string]bool, len(vm.rawExtraFlags)),
+		calcExtraFlags: append([]string(nil), vm.calcExtraFlags...),
+		detectedGC:     vm.detectedGC,
+		hasRAMPercent:  vm.hasRAMPercent,
+		hasAOTOrCDS:    vm.hasAOTOrCDS,
+		hasCompactHdrs: vm.hasCompactHdrs,
+	}
+	for k, v := range vm.memOpts {
+		cp.memOpts[k] = v
+	}
+	for k, v := range vm.memOptPresent {
+		cp.memOptPresent[k] = v
+	}
+	for k, v := range vm.memOptWasRaw {
+		cp.memOptWasRaw[k] = v
+	}
+	for k, v := range vm.rawExtraFlags {
+		cp.rawExtraFlags[k] = v
+	}
+	return cp
+}
+
+// IsPresent reports whether memoryType has been set (either by user raw options or by calculator),
+// correctly returning true even when explicitly set to 0.
+func (vm *VmOptions) IsPresent(memoryType MemoryType) bool {
+	return vm.memOptPresent[memoryType]
+}
+
+// WasRaw reports whether memoryType was explicitly provided by the user.
+func (vm *VmOptions) WasRaw(memoryType MemoryType) bool {
+	return vm.memOptWasRaw[memoryType]
+}
+
+// MemOpt returns the MemSize for memoryType (or MemSizeZero if unset).
+func (vm *VmOptions) MemOpt(memoryType MemoryType) MemSize {
+	return vm.memOpts[memoryType]
+}
+
+// SetMemOpt records a calculated MemSize for memoryType.
+func (vm *VmOptions) SetMemOpt(memoryType MemoryType, size MemSize) {
+	vm.memOpts[memoryType] = size
+	vm.memOptPresent[memoryType] = true
+}
+
+// ClearMemOpt removes memoryType from the tracked options.
+func (vm *VmOptions) ClearMemOpt(memoryType MemoryType) {
+	delete(vm.memOpts, memoryType)
+	delete(vm.memOptPresent, memoryType)
+	delete(vm.memOptWasRaw, memoryType)
+}
+
+// AddCalculatedFlag adds a non-memory JVM flag (e.g. GC flag or CompactObjectHeaders)
+// if the user did not already supply it in raw options.
+func (vm *VmOptions) AddCalculatedFlag(flag string) {
+	if vm.rawExtraFlags[flag] {
+		return
+	}
+	for _, existing := range vm.calcExtraFlags {
+		if existing == flag {
+			return
+		}
+	}
+	vm.calcExtraFlags = append(vm.calcExtraFlags, flag)
+}
+
+// DetectedGC returns the GC strategy detected from user-provided raw options, or empty string if none.
+func (vm *VmOptions) DetectedGC() GCStrategy {
+	return vm.detectedGC
+}
+
+// HasRAMPercentage reports whether the user specified any *RAMPercentage flag.
+func (vm *VmOptions) HasRAMPercentage() bool {
+	return vm.hasRAMPercent
+}
+
+// HasAOTOrCDS reports whether the user specified -XX:AOTCache or -XX:SharedArchiveFile.
+func (vm *VmOptions) HasAOTOrCDS() bool {
+	return vm.hasAOTOrCDS
+}
+
+// HasCompactObjectHeaders reports whether the user specified -XX:+UseCompactObjectHeaders.
+func (vm *VmOptions) HasCompactObjectHeaders() bool {
+	return vm.hasCompactHdrs
+}
+
+// DeltaString returns only the options calculated by the tool (excluding user-supplied raw options)
+// in deterministic order, space-separated.
+func (vm *VmOptions) DeltaString() string {
+	parts := make([]string, 0, int(MemoryTypeLimit)+len(vm.calcExtraFlags))
+	for k := MemoryType(0); k < MemoryTypeLimit; k++ {
+		if !vm.memOptPresent[k] || vm.memOptWasRaw[k] {
+			continue
+		}
+		parts = append(parts, switches[k]+vm.memOpts[k].String())
+	}
+	parts = append(parts, vm.calcExtraFlags...)
+	return strings.Join(parts, " ")
+}
+
+// String returns a human-readable comma-separated list of all tracked memory options in fixed order.
+func (vm *VmOptions) String() string {
+	parts := make([]string, 0, int(MemoryTypeLimit))
+	for k := MemoryType(0); k < MemoryTypeLimit; k++ {
+		if !vm.memOptPresent[k] {
+			continue
+		}
+		parts = append(parts, switches[k]+vm.memOpts[k].String())
+	}
+	return strings.Join(parts, ", ")
 }

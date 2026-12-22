@@ -1,40 +1,14 @@
 #!/usr/bin/env bash
 
-set -e -u
+set -euo pipefail
 
-function build() {
-  local type=$1
-  local target="java-buildpack-memory-calculator-${type}"
+OUTPUT_DIR="${OUTPUT_DIR:-dist}"
+mkdir -p "$OUTPUT_DIR"
 
-  GOOS=${type} go build -a \
-    && mv java-buildpack-memory-calculator ${target} \
-    && tar -czf ${target}.tar.gz ${target} \
-    && echo "Built ${target}.tar.gz"
-}
-
-function upload() {
-  local source=$1
-  local destination=$2
-
-  JFROG_CLI_OFFER_CONFIG=false /usr/local/bin/jfrog rt upload \
-    --url https://repo.spring.io \
-    --user $ARTIFACTORY_USERNAME \
-    --password $ARTIFACTORY_PASSWORD \
-    $1 $2
-}
-
-if [[ $GOPATH == "/go" ]]; then
-  GOPATH=$PWD/gopath
-fi
-
-pushd $GOPATH/src/github.com/cloudfoundry/java-buildpack-memory-calculator
-  build darwin
-  build linux
-
-  upload \
-    java-buildpack-memory-calculator-darwin.tar.gz \
-    $ARTIFACTORY_REPOSITORY/org/cloudfoundry/java-buildpack-memory-calculator/$VERSION/java-buildpack-memory-calculator-$(echo $VERSION | sed "s|SNAPSHOT|$(date '+%Y%m%d.%H%M%S')|")-darwin.tar.gz
-  upload \
-    java-buildpack-memory-calculator-linux.tar.gz \
-    $ARTIFACTORY_REPOSITORY/org/cloudfoundry/java-buildpack-memory-calculator/$VERSION/java-buildpack-memory-calculator-$(echo $VERSION | sed "s|SNAPSHOT|$(date '+%Y%m%d.%H%M%S')|")-linux.tar.gz
-popd
+for target in "linux/amd64" "linux/arm64" "darwin/amd64" "darwin/arm64"; do
+  GOOS="${target%/*}"
+  GOARCH="${target#*/}"
+  echo "Building ${GOOS}/${GOARCH}..."
+  CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" go build -trimpath -ldflags="-s -w" \
+    -o "${OUTPUT_DIR}/java-buildpack-memory-calculator-${GOOS}-${GOARCH}" .
+done

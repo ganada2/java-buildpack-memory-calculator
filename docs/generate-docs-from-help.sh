@@ -1,21 +1,13 @@
-#!/bin/bash
+#!/usr/bin/env bash
 
-if [ ! -z ${DEBUG} ]; then
-    set -x
-fi
+set -euo pipefail
 
-CMD_DOC_FILENAME=help.md
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-echo "# Java Buildpack Memory Calculator Help
-\`\`\`" > $CMD_DOC_FILENAME
-
-go install ..
-
-java-buildpack-memory-calculator -help 2>&1 | grep -v exit\ status\ 2 1>>$CMD_DOC_FILENAME
-
-echo "
-\`\`\`" >> $CMD_DOC_FILENAME
-
-echo "Print contents of $CMD_DOC_FILENAME"
-echo "==================================="
-cat $CMD_DOC_FILENAME
+{
+  echo "# Java Buildpack Memory Calculator Help"
+  echo '```'
+  (cd "$ROOT_DIR" && go run . -help 2>&1)
+  echo '```'
+} > "${SCRIPT_DIR}/help.md"

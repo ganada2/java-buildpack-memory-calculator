@@ -1,31 +1,51 @@
 # Java Buildpack Memory Calculator Help
 ```
 
-java-buildpack-memory-calculator
+java-buildpack-memory-calculator (JDK 21 / JDK 25 & Spring Boot)
 
-Calculates JVM memory switches based on the total memory available, the number of classes the application will load, the number of threads that will be used, and any JVM options provided as input.
+Calculates optimal containerized JVM memory flags for Spring Boot applications
+running on JDK 21 or JDK 25 LTS. Outputs calculated JVM flags to stdout.
+Any memory flag already present in -vm-options is preserved and omitted from output.
 
-The output consists of any calculated memory switches.
+Examples:
+  # Auto-detect container memory for Spring Boot MVC on JDK 21:
+  $ java-buildpack-memory-calculator -explain
 
-If a calculated memory switch value is unsuitable, it can be set in the JVM options provided as input and will no longer be calculated.
+  # Spring Boot 3.2+ with Virtual Threads on 2Gi container:
+  $ java-buildpack-memory-calculator -total-memory=2Gi -profile=virtual-threads -xms-ratio=1.0
 
-Example invocation from a shell:
-$ java-buildpack-memory-calculator -loadedClasses=1000 -stackThreads=10 -totMemory=1g -poolType=metaspace -vmOptions=-XX:MaxDirectMemorySize=100M\ -verbose:gc
+  # Spring Boot WebFlux + Generational ZGC + Fat JAR scan on JDK 25 with Compact Object Headers:
+  $ java-buildpack-memory-calculator -jdk=25 -total-memory=4Gi -profile=webflux -gc=zgc -compact-headers -app-path=app.jar -explain
 
 Usage of java-buildpack-memory-calculator:
-  -headRoom float
-    	percentage of total memory available which will be left unallocated to cover JVM overheads
+  -app-path string
+    	path to a Spring Boot Fat JAR/WAR, JAR, or unpacked directory to estimate loaded classes
+  -class-load-factor float
+    	fraction of classpath .class files expected to load when using -app-path (0.0-1.0] (default 0.35)
+  -compact-headers
+    	enable -XX:+UseCompactObjectHeaders (JDK 25 JEP 519)
+  -emit-gc
+    	emit the selected GC flag(s) if no GC flag is present in -vm-options (default true)
+  -explain
+    	print a detailed memory breakdown report to stderr
+  -gc string
+    	GC strategy: 'auto', 'g1', 'zgc', 'serial', or 'parallel' (default "auto")
+  -headroom float
+    	percentage of total memory reserved for JVM/GC/OS native overhead (< 0 = GC-based default) (default -1)
   -help
-    	prints description and flag help
-  -loadedClasses int
-    	an estimate of the number of classes that will be loaded when the application is running
-  -poolType string
-    	the type of JVM pool used in the calculation. Set this to 'permgen' for Java 7 and to 'metaspace' for Java 8 and later.
-  -stackThreads int
-    	number of threads that will be used
-  -totMemory string
-    	total memory available to allocate, expressed as an integral number of bytes (B), kilobytes (K), megabytes (M) or gigabytes (G), e.g. '1G'
-  -vmOptions string
-    	Java VM options, typically the JAVA_OPTS specified by the user
-
+    	print description, flags, and usage examples
+  -jdk int
+    	target JDK LTS version: 21 or 25 (default 21)
+  -loaded-classes int
+    	estimated number of loaded classes (0 = scan -app-path or use profile default)
+  -profile string
+    	Spring Boot workload profile: 'mvc', 'virtual-threads', 'webflux', or 'batch' (default "mvc")
+  -threads int
+    	number of platform threads (0 = use profile default)
+  -total-memory string
+    	total memory available (e.g. '1G', '512Mi', '2Gi'); auto-detected from cgroup/host if omitted
+  -vm-options string
+    	user-supplied JVM options (e.g. JAVA_OPTS / JAVA_TOOL_OPTIONS)
+  -xms-ratio float
+    	ratio of -Xmx to set as -Xms (e.g. 1.0 sets -Xms=-Xmx, 0 disables -Xms)
 ```

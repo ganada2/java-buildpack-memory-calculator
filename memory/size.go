@@ -1,6 +1,5 @@
-// Encoding: utf-8
-// Cloud Foundry Java Buildpack
 // Copyright (c) 2015-2018 the original author or authors.
+// Copyright (c) 2026 contributors.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -18,143 +17,165 @@ package memory
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 )
 
-// memory_size.go defines the MemSize type which captures a memory size
-// allocation. It understands the normal nK, nM, nG string representations,
-// and permits scaling and comparison operations.  The methods are described
-// in-line.
-
+// MemSize represents a memory allocation size in bytes.
 type MemSize int64
 
 const (
-	bYTE = 1
-	kILO = 1024 * bYTE
-	mEGA = 1024 * kILO
-	gIGA = 1024 * mEGA
+	Byte = 1
+	Kilo = 1024 * Byte
+	Mega = 1024 * Kilo
+	Giga = 1024 * Mega
+	Tera = 1024 * Giga
 )
 
-// The empty memory size.
-const MEMSIZE_ZERO = MemSize(0)
+// MemSizeZero represents zero bytes.
+const MemSizeZero = MemSize(0)
 
-// Construct a new MemSize object from an int64
-func NewMemSize(ms int64) MemSize {
-	return MemSize(ms)
+// NewMemSize constructs a MemSize from a byte count.
+func NewMemSize(bytes int64) MemSize {
+	return MemSize(bytes)
 }
 
-// Construct a new MemSize object from a string description
-//
-// Errors include:
-//	errors from ParseInt
-//	error invalid memory size string '%s'
-func NewMemSizeFromString(ms string) (MemSize, error) {
-	ms = strings.TrimSpace(ms)
+// NewMemSizeFromString parses a memory size string such as "512M", "2G", "1024K",
+// "512Mi", "2Gi", "1T", "1024B", or "0".
+func NewMemSizeFromString(raw string) (MemSize, error) {
+	ms := strings.TrimSpace(raw)
 	if ms == "" {
-		return MEMSIZE_ZERO, fmt.Errorf("memory size string cannot be empty")
+		return MemSizeZero, fmt.Errorf("memory size string cannot be empty")
 	}
 	if ms == "0" {
-		return MEMSIZE_ZERO, nil
+		return MemSizeZero, nil
 	}
 
-	factor, intStr := int64(1), ms[:len(ms)-1]
-	switch ms[len(ms)-1] {
-	case 'b', 'B':
-		factor = bYTE
-	case 'k', 'K':
-		factor = kILO
-	case 'm', 'M':
-		factor = mEGA
-	case 'g', 'G':
-		factor = gIGA
+	upper := strings.ToUpper(ms)
+	var (
+		factor int64
+		numStr string
+	)
+
+	switch {
+	case strings.HasSuffix(upper, "TI"):
+		factor, numStr = Tera, ms[:len(ms)-2]
+	case strings.HasSuffix(upper, "GI"):
+		factor, numStr = Giga, ms[:len(ms)-2]
+	case strings.HasSuffix(upper, "MI"):
+		factor, numStr = Mega, ms[:len(ms)-2]
+	case strings.HasSuffix(upper, "KI"):
+		factor, numStr = Kilo, ms[:len(ms)-2]
+	case strings.HasSuffix(upper, "T"):
+		factor, numStr = Tera, ms[:len(ms)-1]
+	case strings.HasSuffix(upper, "G"):
+		factor, numStr = Giga, ms[:len(ms)-1]
+	case strings.HasSuffix(upper, "M"):
+		factor, numStr = Mega, ms[:len(ms)-1]
+	case strings.HasSuffix(upper, "K"):
+		factor, numStr = Kilo, ms[:len(ms)-1]
+	case strings.HasSuffix(upper, "B"):
+		factor, numStr = Byte, ms[:len(ms)-1]
 	default:
-		return 0, fmt.Errorf("invalid memory size string '%s'", ms)
+		return MemSizeZero, fmt.Errorf("invalid memory size string '%s'", ms)
 	}
 
-	num, err := strconv.ParseInt(intStr, 10, 64)
+	num, err := strconv.ParseInt(numStr, 10, 64)
 	if err != nil {
-		return 0, err
+		return MemSizeZero, fmt.Errorf("invalid memory size string '%s': %w", ms, err)
 	}
 
 	return NewMemSize(num * factor), nil
 }
 
-// The number of bytes in the MemSize
+// Bytes returns the size in bytes.
 func (ms MemSize) Bytes() int64 {
 	return int64(ms)
 }
 
-// The number of (whole) kilobytes in the MemSize
+// Kilos returns the size in whole kibibytes.
 func (ms MemSize) Kilos() int64 {
-	return int64(ms) / kILO
+	return int64(ms) / Kilo
 }
 
-// The number of (whole) megabytes in the MemSize
+// Megas returns the size in whole mebibytes.
 func (ms MemSize) Megas() int64 {
-	return int64(ms) / mEGA
+	return int64(ms) / Mega
 }
 
-// The number of (whole) gigabytes in the MemSize
+// Gigas returns the size in whole gibibytes.
 func (ms MemSize) Gigas() int64 {
-	return int64(ms) / gIGA
+	return int64(ms) / Giga
 }
 
-// A string presentation of the MemSize rounded down to whole numbers of
-// kilobytes, and expressed in the highest unit that is exact using the K,M,G
-// suffices. Less than 1K produces "0" as the string output.
+// String formats the MemSize as a JVM-compatible size string rounded down to
+// whole kibibytes, using the largest exact unit (K, M, G). Less than 1K produces "0".
 func (ms MemSize) String() string {
-	var (
-		val  int64
-		suff string
-	)
-
-	if v := ms.Kilos(); v == 0 {
+	v := ms.Kilos()
+	if v == 0 {
 		return "0"
-	} else if v%mEGA == 0 {
-		val, suff = v/mEGA, "G"
-	} else if v%kILO == 0 {
-		val, suff = v/kILO, "M"
-	} else {
-		val, suff = v, "K"
 	}
 
-	return fmt.Sprintf("%d%s", val, suff)
+	switch {
+	case v%Mega == 0:
+		return fmt.Sprintf("%dG", v/Mega)
+	case v%Kilo == 0:
+		return fmt.Sprintf("%dM", v/Kilo)
+	default:
+		return fmt.Sprintf("%dK", v)
+	}
 }
 
-// True if the receiver has less bytes in it than does other.
+// HumanString formats the MemSize for human-readable reports (e.g., "1.50 GiB", "240.0 MiB").
+func (ms MemSize) HumanString() string {
+	b := float64(ms)
+	abs := math.Abs(b)
+	switch {
+	case abs >= Tera:
+		return fmt.Sprintf("%.2f TiB", b/Tera)
+	case abs >= Giga:
+		return fmt.Sprintf("%.2f GiB", b/Giga)
+	case abs >= Mega:
+		return fmt.Sprintf("%.1f MiB", b/Mega)
+	case abs >= Kilo:
+		return fmt.Sprintf("%.1f KiB", b/Kilo)
+	default:
+		return fmt.Sprintf("%d B", ms)
+	}
+}
+
+// LessThan reports whether ms is strictly less than other.
 func (ms MemSize) LessThan(other MemSize) bool {
-	return ms.Bytes() < other.Bytes()
+	return ms < other
 }
 
-// Produce a new MemSize with the sum of the number of bytes in receiver and other.
+// Add returns the sum of ms and other.
 func (ms MemSize) Add(other MemSize) MemSize {
-	return MemSize(ms + other)
+	return ms + other
 }
 
-// Produce a new MemSize with the difference: the number of bytes in receiver minus that in other.
+// Subtract returns ms minus other.
 func (ms MemSize) Subtract(other MemSize) MemSize {
-	return MemSize(ms - other)
+	return ms - other
 }
 
-// Produce a new MemSize with factor times the number of bytes in it (rounded to nearest integer).
+// Scale multiplies ms by factor, rounding to the nearest byte.
 func (ms MemSize) Scale(factor float64) MemSize {
-	return MemSize(factor*float64(ms) + 0.5)
+	return MemSize(math.Round(factor * float64(ms)))
 }
 
-// True if the receiver has exactly the same number of bytes in it as does other.
+// Equals reports whether ms equals other.
 func (ms MemSize) Equals(other MemSize) bool {
 	return ms == other
 }
 
-// True if the receiver has exactly zero bytes in it.
+// Empty reports whether ms is zero.
 func (ms MemSize) Empty() bool {
 	return ms == 0
 }
 
-// The ratio of the sizes in receiver and other as a floating point number.
-// twoGig.DividedBy(oneGig) should return 2.0.
-// oneGig.DividedBy(twoGig) should return 0.5.
+// DividedBy returns the floating-point ratio ms / other.
 func (ms MemSize) DividedBy(other MemSize) float64 {
 	return float64(ms) / float64(other)
 }

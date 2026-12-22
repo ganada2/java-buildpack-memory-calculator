@@ -1,6 +1,5 @@
-// Encoding: utf-8
-// Cloud Foundry Java Buildpack
 // Copyright (c) 2015-2018 the original author or authors.
+// Copyright (c) 2026 contributors.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -17,46 +16,44 @@
 package main
 
 import (
+	"errors"
+	"flag"
 	"fmt"
 	"os"
 
-	"github.com/cloudfoundry/java-buildpack-memory-calculator/flags"
-	"github.com/cloudfoundry/java-buildpack-memory-calculator/memory"
-)
-
-const (
-	exec_name = "java-buildpack-memory-calculator"
+	"github.com/ganada2/java-buildpack-memory-calculator/flags"
+	"github.com/ganada2/java-buildpack-memory-calculator/memory"
 )
 
 func main() {
-	// validateFlags() will exit on error
-	memSize, numThreads, numLoadedClasses, poolType, rawVmOptions, headRoom := flags.ValidateFlags()
-
-	// Reduce total memory to make head room
-	memSize = memory.MemSize(float64(memSize) * (100-headRoom) / 100)
-
-	// default the number of threads if it was not supplied
-	if numThreads == 0 {
-		numThreads = 50
+	opts, err := flags.Parse(os.Args[1:], memory.DefaultMemoryDetector(), os.Stderr)
+	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			os.Exit(0)
+		}
+		fmt.Fprintf(os.Stderr, "%s\n", err)
+		os.Exit(1)
+	}
+	if opts.ShowHelp {
+		os.Exit(0)
 	}
 
-	vmOptions, err := memory.NewVmOptions(rawVmOptions)
+	vmOptions, err := memory.NewVmOptions(opts.VmOptions)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Problem with vmOptions: %s\n", err)
+		fmt.Fprintf(os.Stderr, "Problem with -vm-options: %s\n", err)
 		os.Exit(1)
 	}
 
-	allocator, err := memory.NewAllocator(poolType, vmOptions)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Cannot allocate JVM memory configuration: %s\n", err)
-		os.Exit(1)
-	}
-
-	if err = allocator.Calculate(numLoadedClasses, numThreads, memSize); err != nil {
+	allocator := memory.NewAllocator(vmOptions)
+	if err := allocator.Calculate(opts.Config); err != nil {
 		fmt.Fprintf(os.Stderr, "Cannot calculate JVM memory configuration: %s\n", err)
 		os.Exit(1)
 	}
 
-	// Print outputs to standard output for consumption by the caller
+	if opts.Explain {
+		fmt.Fprint(os.Stderr, allocator.Breakdown().FormatExplain())
+	}
+
+	// Print calculated JVM switches to stdout for direct consumption by JAVA_OPTS / JAVA_TOOL_OPTIONS
 	fmt.Fprint(os.Stdout, allocator.String())
 }
